@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { finalizeEvent, generateSecretKey, getPublicKey, nip44, verifyEvent } from "nostr-tools";
 
-import { createBunkerSigner, type RpcTransport } from "../src/nostr/bunker.ts";
+import { createBunkerSigner, deriveClientSecret, type RpcTransport } from "../src/nostr/bunker.ts";
 import type { BunkerPointer } from "../src/nostr/signer.ts";
 
 /**
@@ -331,5 +331,32 @@ describe("bunker signer response verification", () => {
     const event = await (await signing("normal")) as { pubkey: string; content: string };
     assert.equal(event.content, "the real release notes");
     assert.equal(event.pubkey, getPublicKey(signerSecret));
+  });
+});
+
+describe("client identity", () => {
+  test("is stable for the same bunker secret", () => {
+    // A NIP-46 signer records the connection against the client key it first
+    // saw, so a CI job that generated a fresh key every run would be rejected
+    // as an unknown client on every run but the first.
+    assert.equal(
+      Buffer.from(deriveClientSecret("pairing-secret")).toString("hex"),
+      Buffer.from(deriveClientSecret("pairing-secret")).toString("hex"),
+    );
+  });
+
+  test("differs for a different bunker secret", () => {
+    assert.notEqual(
+      Buffer.from(deriveClientSecret("pairing-secret")).toString("hex"),
+      Buffer.from(deriveClientSecret("another-secret")).toString("hex"),
+    );
+  });
+
+  test("is a usable Nostr secret key", () => {
+    const derived = deriveClientSecret("pairing-secret");
+    assert.equal(derived.length, 32);
+    // It has to be a valid secp256k1 key, or the client could not sign its own
+    // NIP-46 requests.
+    assert.match(getPublicKey(derived), /^[0-9a-f]{64}$/);
   });
 });

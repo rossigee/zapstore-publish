@@ -11887,14 +11887,14 @@ var AbstractRelay = class {
     }
   }
   async reconnect() {
-    const backoff = this.resubscribeBackoff[Math.min(this.reconnectAttempts, this.resubscribeBackoff.length - 1)];
+    const backoff2 = this.resubscribeBackoff[Math.min(this.reconnectAttempts, this.resubscribeBackoff.length - 1)];
     this.reconnectAttempts++;
     this.reconnectTimeoutHandle = setTimeout(async () => {
       try {
         await this.connect();
       } catch (err2) {
       }
-    }, backoff);
+    }, backoff2);
   }
   handleHardClose(reason) {
     if (this.ws) {
@@ -12466,18 +12466,18 @@ var AbstractSimplePool = class {
     });
   }
   subscribe(relays, filter, params) {
-    const request = [];
+    const request2 = [];
     const uniqUrls = [];
     for (let i22 = 0; i22 < relays.length; i22++) {
       const url = normalizeURL(relays[i22]);
-      if (!request.find((r) => r.url === url)) {
+      if (!request2.find((r) => r.url === url)) {
         if (uniqUrls.indexOf(url) === -1) {
           uniqUrls.push(url);
-          request.push({ url, filter });
+          request2.push({ url, filter });
         }
       }
     }
-    return this.subscribeMap(request, params);
+    return this.subscribeMap(request2, params);
   }
   subscribeMany(relays, filter, params) {
     return this.subscribe(relays, filter, params);
@@ -15052,6 +15052,7 @@ function extractReleaseNotes(text, version) {
 }
 
 // src/nostr/bunker.ts
+import { createHash } from "node:crypto";
 var RPC_KIND = 24133;
 var DEFAULT_PERMS = ["sign_event", "get_public_key"];
 var relayTransport = async (pointer, identity) => {
@@ -15067,8 +15068,8 @@ var relayTransport = async (pointer, identity) => {
     }
   );
   return {
-    async publish(request) {
-      await Promise.all(pool.publish(pointer.relays, finalizeEvent(request, identity.secret)));
+    async publish(request2) {
+      await Promise.all(pool.publish(pointer.relays, finalizeEvent(request2, identity.secret)));
     },
     onResponse(next) {
       handler = next;
@@ -15079,10 +15080,74 @@ var relayTransport = async (pointer, identity) => {
     }
   };
 };
+function serializedEvent(event) {
+  return JSON.stringify([
+    0,
+    event.pubkey,
+    event.created_at,
+    event.kind,
+    event.tags,
+    event.content
+  ]);
+}
+function getEventHash2(serialized) {
+  return createHash("sha256").update(serialized, "utf8").digest("hex");
+}
+function parseSignedEvent(serialized) {
+  let parsed;
+  try {
+    parsed = JSON.parse(serialized);
+  } catch {
+    throw new Error("remote signer returned a response that is not JSON");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("remote signer returned a response that is not an event object");
+  }
+  const event = parsed;
+  if (typeof event.sig !== "string" || !event.sig) {
+    throw new Error("remote signer returned an event without a signature");
+  }
+  if (typeof event.id !== "string" || !event.id) {
+    throw new Error("remote signer returned an event without an id");
+  }
+  if (typeof event.pubkey !== "string" || !/^[0-9a-f]{64}$/.test(event.pubkey)) {
+    throw new Error("remote signer returned an event without a usable pubkey");
+  }
+  if (!Array.isArray(event.tags) || typeof event.content !== "string" || typeof event.created_at !== "number") {
+    throw new Error("remote signer returned an event with a malformed body");
+  }
+  return event;
+}
+function assertMatchesTemplate(event, template) {
+  if (event.kind !== template.kind) {
+    throw new Error(`remote signer returned a kind ${event.kind} event, asked for kind ${template.kind}`);
+  }
+  if (event.created_at !== template.created_at) {
+    throw new Error(
+      `remote signer returned created_at ${event.created_at}, asked for ${template.created_at}`
+    );
+  }
+  if (event.content !== template.content) {
+    throw new Error("remote signer altered the event content");
+  }
+  if (!tagsEqual(event.tags, template.tags)) {
+    throw new Error("remote signer altered the event tags");
+  }
+}
+function tagsEqual(a, b) {
+  if (a.length !== b.length) return false;
+  return a.every((tag, index) => {
+    const other = b[index];
+    return other !== void 0 && tag.length === other.length && tag.every((v, i3) => v === other[i3]);
+  });
+}
+function deriveClientSecret(bunkerSecret) {
+  return createHash("sha256").update(`zapstore-publish:nip46-client:${bunkerSecret}`, "utf8").digest();
+}
 async function createBunkerSigner(pointer, options = {}) {
   const timeoutMs = options.timeoutMs ?? 6e4;
   const perms = options.perms ?? DEFAULT_PERMS;
-  const secret = options.clientSecret ?? generateSecretKey();
+  const secret = options.clientSecret ?? (pointer.secret ? deriveClientSecret(pointer.secret) : generateSecretKey());
   const pubkey = getPublicKey(secret);
   const conversationKey = nip44_exports.getConversationKey(secret, pointer.remoteSignerPubkey);
   const transport = await (options.transport ?? relayTransport)(pointer, { secret, pubkey });
@@ -15104,7 +15169,7 @@ async function createBunkerSigner(pointer, options = {}) {
     else waiter.reject(new Error(`remote signer returned no result for ${response.id}`));
   });
   let nextId = 0;
-  const request = async (method, params) => {
+  const request2 = async (method, params) => {
     const id = String(++nextId);
     const envelope = JSON.stringify({ id, method, params });
     const answer = new Promise((resolve, reject) => {
@@ -15130,14 +15195,14 @@ async function createBunkerSigner(pointer, options = {}) {
     connectParams.push(JSON.stringify({ name: options.clientName, url: options.clientUrl }));
   }
   try {
-    await request("connect", connectParams);
+    await request2("connect", connectParams);
   } catch (cause) {
     await transport.close();
     throw new Error(
       `could not connect to the remote signer: ${cause instanceof Error ? cause.message : String(cause)}`
     );
   }
-  const publicKey = await request("get_public_key", []);
+  const publicKey = await request2("get_public_key", []);
   if (!/^[0-9a-f]{64}$/i.test(publicKey)) {
     await transport.close();
     throw new Error(`remote signer returned an implausible public key: ${publicKey.slice(0, 16)}`);
@@ -15146,11 +15211,20 @@ async function createBunkerSigner(pointer, options = {}) {
     publicKey,
     kind: "bunker",
     async signEvent(template) {
-      const serialized = await request("sign_event", [JSON.stringify(template)]);
-      const signed = JSON.parse(serialized);
-      if (!signed.sig || !signed.id) {
-        throw new Error("remote signer returned an event without a signature");
+      const serialized = await request2("sign_event", [JSON.stringify(template)]);
+      const signed = parseSignedEvent(serialized);
+      if (signed.pubkey !== publicKey) {
+        throw new Error(
+          `remote signer returned an event for ${signed.pubkey.slice(0, 16)}\u2026 but get_public_key reported ${publicKey.slice(0, 16)}\u2026`
+        );
       }
+      if (signed.id !== getEventHash2(serializedEvent(signed))) {
+        throw new Error("remote signer returned an event whose id does not match its content");
+      }
+      if (!verifyEvent(signed)) {
+        throw new Error("remote signer returned an event with an invalid signature");
+      }
+      assertMatchesTemplate(signed, template);
       return signed;
     },
     async close() {
@@ -15939,7 +16013,7 @@ function readManifest(apk) {
 }
 
 // src/apk/signing-block.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 var MAGIC = "APK Sig Block 42";
 var MAGIC_LEN = 16;
 var SCHEME_V2 = 1896449818;
@@ -16095,7 +16169,7 @@ function signingCertificateSha256(apk) {
     const der = certificateFromSchemeBlock(value);
     if (!der || der.length === 0) continue;
     const info = {
-      sha256: createHash("sha256").update(der).digest("hex"),
+      sha256: createHash2("sha256").update(der).digest("hex"),
       scheme: id === SCHEME_V3 ? "v3" : "v2",
       derLength: der.length
     };
@@ -16110,7 +16184,7 @@ function signingCertificateSha256(apk) {
 }
 
 // src/blossom.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 var BlossomError = class extends Error {
   /** HTTP status, when the failure came from a server response. */
   status;
@@ -16121,7 +16195,7 @@ var BlossomError = class extends Error {
   }
 };
 function sha256Hex(data) {
-  return createHash2("sha256").update(data).digest("hex");
+  return createHash3("sha256").update(data).digest("hex");
 }
 function blobUrl(baseUrl, sha2562) {
   return `${baseUrl.replace(/\/+$/, "")}/${sha2562}`;
@@ -16421,6 +16495,32 @@ function parseGitHubRepository(repository) {
   }
   return { owner: match[1], repo: match[2].replace(/\.git$/, "") };
 }
+var GITHUB_TIMEOUT_MS = 3e4;
+var GITHUB_ATTEMPTS = 3;
+var RETRY_BASE_MS = 500;
+async function backoff(attempt) {
+  await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_MS * 2 ** attempt));
+}
+async function request(url, init, doFetch, timeoutMs) {
+  let lastError;
+  for (let attempt = 0; attempt < GITHUB_ATTEMPTS; attempt++) {
+    if (attempt > 0) await backoff(attempt - 1);
+    try {
+      const response = await doFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      if (response.ok) return response;
+      const retryable = response.status >= 500 || response.status === 429;
+      if (!retryable || attempt === GITHUB_ATTEMPTS - 1) return response;
+      const retryAfter = Number(response.headers.get("retry-after"));
+      if (Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter * 1e3 <= timeoutMs) {
+        await new Promise((resolve) => setTimeout(resolve, retryAfter * 1e3));
+      }
+    } catch (cause) {
+      lastError = cause;
+      if (attempt === GITHUB_ATTEMPTS - 1) throw cause;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`request to ${url} failed`);
+}
 async function listReleases(options) {
   const { owner, repo } = parseGitHubRepository(options.repository);
   const doFetch = options.fetchImpl ?? fetch;
@@ -16430,7 +16530,7 @@ async function listReleases(options) {
     "X-GitHub-Api-Version": "2022-11-28"
   };
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await doFetch(url, { headers });
+  const response = await request(url, { headers }, doFetch, options.timeoutMs ?? GITHUB_TIMEOUT_MS);
   if (!response.ok) {
     throw new SourceError(
       `listing releases for ${owner}/${repo} failed with ${response.status}${response.status === 403 ? " (rate limited or token missing)" : ""}`
@@ -16458,7 +16558,7 @@ async function downloadAsset(asset, options) {
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
   const url = asset.browserDownloadUrl ?? (asset.id !== void 0 ? `${assetUrl(options.repository, asset.id)}` : void 0);
   if (!url) throw new SourceError(`asset ${asset.name} has no download URL`);
-  const response = await doFetch(url, { headers });
+  const response = await request(url, { headers }, doFetch, options.timeoutMs ?? GITHUB_TIMEOUT_MS);
   if (!response.ok) {
     throw new SourceError(`downloading ${asset.name} failed with ${response.status}`);
   }

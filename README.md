@@ -101,6 +101,26 @@ is a scoped, revocable capability token, and the key never leaves the signer.
 switch later without changing the workflow. Any NIP-46 signer works; look for one
 supporting per-connection `perms` so the session can be limited to `sign_event`.
 
+### The client identity is stable across runs
+
+A NIP-46 signer records the connection against the client key it saw on the
+first `connect`, and rejects any later client it does not recognise. A job that
+generated a fresh ephemeral key every run would therefore be rejected as an
+unknown client on every run but the first, so the client key here is derived
+from the bunker secret (SHA-256 of a fixed label and the secret). The same
+bunker URL always presents the same identity, a new secret is a new identity,
+and the derivation is one-way, so the public key reveals nothing about the
+secret.
+
+Two consequences for the signer side:
+
+* The relay named in the bunker URL has to accept NIP-46 traffic. A relay that
+  only stores the kinds of the listing (kind 3063, 30063, 32267) rejects the
+  kind 24133 RPC events with a NOTICE, and the connection then fails with
+  `event kind is not in the allowed list`.
+* The signer has to grant `sign_event` for the kinds being published, either as
+  the connection's seeded permissions or by approving the request.
+
 ## Inputs
 
 | Input | Default | Purpose |

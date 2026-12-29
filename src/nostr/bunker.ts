@@ -213,10 +213,29 @@ function tagsEqual(a: string[][], b: string[][]): boolean {
 }
 
 /**
+ * The client identity for a bunker connection, derived from the bunker secret.
+ *
+ * A NIP-46 signer records the connection against the client key it first saw.
+ * A fresh ephemeral key on every run would therefore look like a new client
+ * every time, and the signer would reject every run after the first with
+ * "Unknown client" — CI has no other way to identify itself across jobs.
+ *
+ * The bunker secret is the capability that authorises this client, so deriving
+ * the key from it gives a stable identity that is still bound to the secret:
+ * a new secret is a new identity, and a stolen secret is a stolen identity.
+ * The derivation is one-way, so the public key reveals nothing about the
+ * secret, and the secret never leaves the process.
+ */
+export function deriveClientSecret(bunkerSecret: string): Uint8Array {
+  return createHash("sha256").update(`zapstore-publish:nip46-client:${bunkerSecret}`, "utf8").digest();
+}
+
+/**
  * A signer that delegates to a NIP-46 remote signer.
  *
- * Each call generates a fresh ephemeral keypair and its own subscription, so a
- * short-lived CI job needs no persisted session state.
+ * Each call gets its own subscription, so a short-lived CI job needs no
+ * persisted session state. The client key is derived from the bunker secret
+ * when there is one, so the same bunker URL always presents the same identity.
  */
 export async function createBunkerSigner(
   pointer: BunkerPointer,
@@ -225,7 +244,8 @@ export async function createBunkerSigner(
   const timeoutMs = options.timeoutMs ?? 60_000;
   const perms = options.perms ?? DEFAULT_PERMS;
 
-  const secret = options.clientSecret ?? generateSecretKey();
+  const secret =
+    options.clientSecret ?? (pointer.secret ? deriveClientSecret(pointer.secret) : generateSecretKey());
   const pubkey = getPublicKey(secret);
 
   // NIP-44 derives a single conversation key per pair of identities, used for
