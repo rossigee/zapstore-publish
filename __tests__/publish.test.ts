@@ -338,6 +338,8 @@ describe("publishRelease awaiting the relay", () => {
       relays,
       pool: fake.pool,
       log,
+      publishAttempts: 1,
+      publishRetryDelayMs: 0,
     });
   }
 
@@ -404,5 +406,56 @@ describe("publishRelease awaiting the relay", () => {
 
     // Four events of three relays is twelve. A partial await settles fewer.
     assert.equal(fake.state.settled, 12);
+  });
+
+  // A relay that is slow to answer or briefly unreachable is a transient
+  // failure. The release workflow failed with "connection failure: connection
+  // timed out" while publishing to relay.zapstore.dev, which turned a good
+  // build into a failed release. The event is signed, so it can be sent again.
+  test("retries a publish that a relay refused the first time", async () => {
+    const server = await serveApk();
+    const messages: string[] = [];
+    let attempts = 0;
+
+    const pool = {
+      publish(relays: string[], event: { kind: number }) {
+        attempts += 1;
+        const first = attempts === 1;
+        return relays.map(() =>
+          Promise.resolve().then(() => {
+            if (first) throw new Error("connection failure: connection timed out");
+            return "ok";
+          }),
+        );
+      },
+      close() {},
+    };
+
+    const { configPath } = scaffold();
+    try {
+      await publishRelease({
+        config: await loadConfig(configPath),
+        signer: createLocalSigner(new Uint8Array(32).fill(9)),
+        apk: server.url,
+        relays: ["wss://relay.example"],
+        pool,
+        log: (message) => messages.push(message),
+        publishAttempts: 3,
+        publishRetryDelayMs: 0,
+      });
+    } finally {
+      await server.close();
+    }
+
+    assert.ok(attempts > 1, "the publish was not retried");
+    assert.ok(
+      messages.some((m) => /failed on attempt 1 of 3/.test(m)),
+      "the retry was not reported",
+    );
+    assert.equal(
+      messages.filter((m) => /^published kind/.test(m)).length,
+      4,
+      "every event was published after the retry",
+    );
   });
 });

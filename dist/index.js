@@ -16624,6 +16624,12 @@ function inspectApk(apk) {
     platforms: platformsForArchitectures(nativeArchitectures(apk))
   };
 }
+var RELAY_CONNECT_TIMEOUT_MS = 3e4;
+var PUBLISH_ATTEMPTS = 3;
+var PUBLISH_RETRY_DELAY_MS = 5e3;
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 function pubkeyToHex(value) {
   if (/^[0-9a-f]{64}$/i.test(value)) return value.toLowerCase();
   const decoded = nip19_exports.decode(value);
@@ -16706,7 +16712,9 @@ async function publishRelease(options) {
     throw new PublishError("a locally built APK needs a Blossom URL to be uploaded to");
   }
   const uploadOrPassThrough = async (reference) => signOnly ? reference : upload(reference);
-  const pool = options.pool ?? new SimplePool();
+  const pool = options.pool ?? // The pool is created with a longer connection timeout than the
+  // nostr-tools default; see RELAY_CONNECT_TIMEOUT_MS.
+  new SimplePool({ maxWaitForConnection: RELAY_CONNECT_TIMEOUT_MS });
   try {
     const signer = options.signer;
     if (!signer) throw new PublishError("a signer is required to publish");
@@ -16715,7 +16723,24 @@ async function publishRelease(options) {
       if (signOnly) {
         log2(`signed kind ${template.kind} ${signed.id.slice(0, 16)}\u2026 (not published)`);
       } else {
-        await Promise.all(pool.publish(options.relays, signed));
+        let lastError;
+        const attempts = options.publishAttempts ?? PUBLISH_ATTEMPTS;
+        const retryDelay = options.publishRetryDelayMs ?? PUBLISH_RETRY_DELAY_MS;
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+          try {
+            await Promise.all(pool.publish(options.relays, signed));
+            lastError = void 0;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (attempt === attempts) break;
+            log2(
+              `publishing kind ${template.kind} failed on attempt ${attempt} of ${attempts}: ${String(error)}`
+            );
+            await sleep(retryDelay * attempt);
+          }
+        }
+        if (lastError !== void 0) throw lastError;
         log2(`published kind ${template.kind} ${signed.id.slice(0, 16)}\u2026`);
       }
       return signed;

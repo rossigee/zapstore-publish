@@ -93,6 +93,10 @@ export interface PublishOptions {
    * relay, and nothing else in this file is worth a network.
    */
   pool?: RelayPool;
+  /** Overrides how many times a publish is attempted. */
+  publishAttempts?: number;
+  /** Overrides the wait between publish attempts, in milliseconds. */
+  publishRetryDelayMs?: number;
 }
 
 /**
@@ -105,6 +109,27 @@ export interface PublishOptions {
 export interface RelayPool {
   publish(relays: string[], event: VerifiedEvent): Promise<unknown>[];
   close(relays: string[]): void;
+}
+
+/**
+ * How long to wait for a relay connection.
+ *
+ * nostr-tools defaults to three seconds, which is short enough to fail on a
+ * slow or freshly woken DNS path: the release workflow failed with
+ * "connection failure: connection timed out" while publishing to
+ * relay.zapstore.dev from a runner. Thirty seconds is still well inside the
+ * CI job budget.
+ */
+const RELAY_CONNECT_TIMEOUT_MS = 30_000;
+
+/** How many times a publish is retried before the job fails. */
+const PUBLISH_ATTEMPTS = 3;
+
+/** Waits between publish attempts. */
+const PUBLISH_RETRY_DELAY_MS = 5_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export interface PublishedRelease {
@@ -237,7 +262,11 @@ export async function publishRelease(options: PublishOptions): Promise<Published
   const uploadOrPassThrough = async (reference: string): Promise<string> =>
     signOnly ? reference : upload(reference);
 
-  const pool: RelayPool = options.pool ?? new SimplePool();
+  const pool: RelayPool =
+    options.pool ??
+    // The pool is created with a longer connection timeout than the
+    // nostr-tools default; see RELAY_CONNECT_TIMEOUT_MS.
+    new SimplePool({ maxWaitForConnection: RELAY_CONNECT_TIMEOUT_MS } as never);
   try {
     // Narrowed by the guard above: check mode has already returned.
     const signer = options.signer;
@@ -251,7 +280,29 @@ export async function publishRelease(options: PublishOptions): Promise<Published
         // One promise per relay, so every one has to be awaited or a rejected
         // publish becomes an unhandled rejection and the "published" line below
         // is printed for an event no relay has accepted.
-        await Promise.all(pool.publish(options.relays, signed));
+        //
+        // A relay that is slow to answer, briefly unreachable or restarting is
+        // a transient failure, not a reason to fail the release: the event is
+        // signed and can be sent again. Only the last attempt propagates the
+        // error.
+        let lastError: unknown;
+        const attempts = options.publishAttempts ?? PUBLISH_ATTEMPTS;
+        const retryDelay = options.publishRetryDelayMs ?? PUBLISH_RETRY_DELAY_MS;
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+          try {
+            await Promise.all(pool.publish(options.relays, signed));
+            lastError = undefined;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (attempt === attempts) break;
+            log(
+              `publishing kind ${template.kind} failed on attempt ${attempt} of ${attempts}: ${String(error)}`,
+            );
+            await sleep(retryDelay * attempt);
+          }
+        }
+        if (lastError !== undefined) throw lastError;
         log(`published kind ${template.kind} ${signed.id.slice(0, 16)}…`);
       }
       return signed;
