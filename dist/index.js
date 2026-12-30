@@ -16113,7 +16113,7 @@ function* pairs(apk, block) {
     throw new Error(`APK signing block pairs end at ${pos} but the block ends at ${block.pairsEnd}`);
   }
 }
-function certificateFromSchemeBlock(value) {
+function certificateFromSchemeBlock(value, scheme) {
   const outer = new Cursor(value);
   const signersLength = outer.u32();
   if (signersLength < 4 || signersLength > value.length) {
@@ -16127,6 +16127,13 @@ function certificateFromSchemeBlock(value) {
     throw new RangeError(`signer declares a ${signedDataLength} byte signed-data region`);
   }
   inSigner.pos += signedDataLength;
+  if (scheme === "v3") {
+    const minSdk = inSigner.u32();
+    const maxSdk = inSigner.u32();
+    if (minSdk > maxSdk) {
+      throw new RangeError(`v3 signer declares an SDK range of ${minSdk}..${maxSdk}`);
+    }
+  }
   inSigner.slice();
   inSigner.slice();
   const inSignedData = new Cursor(signedData);
@@ -16166,7 +16173,7 @@ function signingCertificateSha256(apk) {
     if (id === SCHEME_V2) sawV2 = true;
     if (id === SCHEME_V3) sawV3 = true;
     if (id !== SCHEME_V2 && id !== SCHEME_V3) continue;
-    const der = certificateFromSchemeBlock(value);
+    const der = certificateFromSchemeBlock(value, id === SCHEME_V3 ? "v3" : "v2");
     if (!der || der.length === 0) continue;
     const info = {
       sha256: createHash2("sha256").update(der).digest("hex"),

@@ -25,3 +25,16 @@ export function loadApk(): Buffer {
   const path = fileURLToPath(new URL("./fixtures/minimal-debug.apk.gz", import.meta.url));
   return gunzipSync(readFileSync(path));
 }
+
+/**
+ * Loads the v3-signed variant of the same APK.
+ *
+ * v3 is not v2 with a different number: it puts the SDK range into the signer,
+ * between the signed data and the signatures, so a parser that walks a v2
+ * signer lands eight bytes early and reads a length out of the min SDK. This
+ * fixture is what catches that.
+ */
+export function loadApkV3(): Buffer {
+  const path = fileURLToPath(new URL("./fixtures/minimal-debug-v3.apk.gz", import.meta.url));
+  return gunzipSync(readFileSync(path));
+}

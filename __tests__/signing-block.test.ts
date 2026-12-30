@@ -7,7 +7,7 @@ import {
   findCentralDirectoryOffset,
   CertificateNotFoundError,
 } from "../src/apk/signing-block.ts";
-import { loadApk } from "./helpers.ts";
+import { loadApk, loadApkV3 } from "./helpers.ts";
 
 /**
  * Ground truth captured from the Android SDK build tools, not from this parser:
@@ -24,6 +24,10 @@ import { loadApk } from "./helpers.ts";
 const EXPECTED_CERT_SHA256 =
   "925d2fefa4c7ab702ad35df1cf35ba7976faa7f2b2e0dd76d9b35d0859fe5bf9";
 
+/** The certificate of the v3-signed fixture, as apksigner prints it. */
+const EXPECTED_CERT_SHA256_V3 =
+  "f0af3dca1093f2a33d5f16200b4fbc0e034846dab04dbbaf8ef0c7d8af290004";
+
 describe("APK signing block", () => {
   test("certificate fingerprint matches apksigner", () => {
     const apk = loadApk();
@@ -32,6 +36,23 @@ describe("APK signing block", () => {
     assert.equal(info.sha256, EXPECTED_CERT_SHA256);
     assert.equal(info.scheme, "v2");
     assert.equal(info.derLength, 791);
+  });
+
+  test("reads a v3 signer, whose SDK range sits inside the signer", () => {
+    // Ground truth from the Android SDK build tools, on the v3-signed fixture:
+    //
+    //   apksigner verify --verbose --print-certs minimal-debug-v3.apk
+    //     Verified using v2 scheme (APK Signature Scheme v2): false
+    //     Verified using v3 scheme (APK Signature Scheme v3): true
+    //     Signer #1 certificate SHA-256 digest: f0af3dca...
+    //
+    // A v3 signer carries min SDK and max SDK between the signed data and the
+    // signatures. A parser that walks it as a v2 signer reads the min SDK as a
+    // length and never reaches the certificate.
+    const info = signingCertificateSha256(loadApkV3());
+
+    assert.equal(info.sha256, EXPECTED_CERT_SHA256_V3);
+    assert.equal(info.scheme, "v3");
   });
 
   test("locates the signing block adjacent to the central directory", () => {

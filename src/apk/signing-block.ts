@@ -186,14 +186,19 @@ function* pairs(apk: Buffer, block: SigningBlock): Generator<{ id: number; value
  * byte count:
  *
  *     value    := signers-length, signer-length, signer
- *     signer   := signed-data, signatures, public-key [, min-sdk, max-sdk]
+ *     signer   := signed-data, signatures, public-key
  *     signed-data := digests, certificates, additional-attributes
+ *
+ * v3 differs from v2 in one place: the signer carries the SDK range, as
+ * `min-sdk` and `max-sdk` (two uint32s), between the signed data and the
+ * signatures. Reading a v3 signer as a v2 one lands on the min SDK where the
+ * signatures length is expected, and every later read is off by eight bytes.
  *
  * Only the first certificate is needed. The signers length is read for
  * validation but not traversed: the first signer's length immediately follows
  * it, and stepping over the whole region first would run past the end.
  */
-function certificateFromSchemeBlock(value: Buffer): Buffer | undefined {
+function certificateFromSchemeBlock(value: Buffer, scheme: "v2" | "v3"): Buffer | undefined {
   const outer = new Cursor(value);
 
   const signersLength = outer.u32();
@@ -210,6 +215,14 @@ function certificateFromSchemeBlock(value: Buffer): Buffer | undefined {
     throw new RangeError(`signer declares a ${signedDataLength} byte signed-data region`);
   }
   inSigner.pos += signedDataLength;
+
+  if (scheme === "v3") {
+    const minSdk = inSigner.u32();
+    const maxSdk = inSigner.u32();
+    if (minSdk > maxSdk) {
+      throw new RangeError(`v3 signer declares an SDK range of ${minSdk}..${maxSdk}`);
+    }
+  }
 
   inSigner.slice(); // signatures
   inSigner.slice(); // public key
@@ -279,7 +292,7 @@ export function signingCertificateSha256(apk: Buffer): CertificateInfo {
     if (id === SCHEME_V3) sawV3 = true;
     if (id !== SCHEME_V2 && id !== SCHEME_V3) continue;
 
-    const der = certificateFromSchemeBlock(value);
+    const der = certificateFromSchemeBlock(value, id === SCHEME_V3 ? "v3" : "v2");
     if (!der || der.length === 0) continue;
 
     const info: CertificateInfo = {
