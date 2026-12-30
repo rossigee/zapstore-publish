@@ -43,8 +43,34 @@ inputs:
       check    resolve and validate everything, then stop without publishing
       sign     build and sign every event but publish nothing, for verifying a
                signing credential before trusting it with a real publish
+      claim    publish a NIP-C1 identity proof (the Zapstore claim) for the
+               release certificate, renewing the claim without publishing a
+               release
     required: false
     default: publish
+
+  claim-certificate-hash:
+    description: >-
+      Lowercase hex SHA-256 of the DER encoded signing certificate the claim
+      is about. Only used in claim mode.
+    required: false
+
+  claim-signature:
+    description: >-
+      Base64 signature of the proof message, made with the private key of the
+      signing certificate. Only used in claim mode.
+    required: false
+
+  claim-created-at:
+    description: >-
+      Unix seconds the claim was created. It has to match the message the
+      certificate signed. Only used in claim mode.
+    required: false
+
+  claim-expiry:
+    description: >-
+      Unix seconds the claim expires. Only used in claim mode.
+    required: false
 
   skip-if-unconfigured:
     description: >-
@@ -65,6 +91,12 @@ outputs:
     description: Lowercase hex SHA-256 of the published APK.
   certificate-sha256:
     description: Lowercase hex SHA-256 of the APK signing certificate.
+  claim-event-id:
+    description: Event id of the published kind 30509 identity proof event.
+  claim-certificate-hash:
+    description: Certificate the published claim is about.
+  claim-expiry:
+    description: Unix seconds the published claim expires.
 
 runs:
   using: node24

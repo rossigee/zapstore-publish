@@ -16630,6 +16630,26 @@ var PUBLISH_RETRY_DELAY_MS = 5e3;
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+function createRelayPool() {
+  return new SimplePool({ maxWaitForConnection: RELAY_CONNECT_TIMEOUT_MS });
+}
+async function publishEventWithRetry(options) {
+  const attempts = options.attempts ?? PUBLISH_ATTEMPTS;
+  const retryDelay = options.retryDelayMs ?? PUBLISH_RETRY_DELAY_MS;
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await Promise.all(options.pool.publish(options.relays, options.event));
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts) break;
+      options.log(`${options.label} failed on attempt ${attempt} of ${attempts}: ${String(error)}`);
+      await sleep(retryDelay * attempt);
+    }
+  }
+  throw lastError;
+}
 function pubkeyToHex(value) {
   if (/^[0-9a-f]{64}$/i.test(value)) return value.toLowerCase();
   const decoded = nip19_exports.decode(value);
@@ -16712,9 +16732,7 @@ async function publishRelease(options) {
     throw new PublishError("a locally built APK needs a Blossom URL to be uploaded to");
   }
   const uploadOrPassThrough = async (reference) => signOnly ? reference : upload(reference);
-  const pool = options.pool ?? // The pool is created with a longer connection timeout than the
-  // nostr-tools default; see RELAY_CONNECT_TIMEOUT_MS.
-  new SimplePool({ maxWaitForConnection: RELAY_CONNECT_TIMEOUT_MS });
+  const pool = options.pool ?? createRelayPool();
   try {
     const signer = options.signer;
     if (!signer) throw new PublishError("a signer is required to publish");
@@ -16723,24 +16741,15 @@ async function publishRelease(options) {
       if (signOnly) {
         log2(`signed kind ${template.kind} ${signed.id.slice(0, 16)}\u2026 (not published)`);
       } else {
-        let lastError;
-        const attempts = options.publishAttempts ?? PUBLISH_ATTEMPTS;
-        const retryDelay = options.publishRetryDelayMs ?? PUBLISH_RETRY_DELAY_MS;
-        for (let attempt = 1; attempt <= attempts; attempt++) {
-          try {
-            await Promise.all(pool.publish(options.relays, signed));
-            lastError = void 0;
-            break;
-          } catch (error) {
-            lastError = error;
-            if (attempt === attempts) break;
-            log2(
-              `publishing kind ${template.kind} failed on attempt ${attempt} of ${attempts}: ${String(error)}`
-            );
-            await sleep(retryDelay * attempt);
-          }
-        }
-        if (lastError !== void 0) throw lastError;
+        await publishEventWithRetry({
+          pool,
+          relays: options.relays,
+          event: signed,
+          label: `publishing kind ${template.kind}`,
+          attempts: options.publishAttempts,
+          retryDelayMs: options.publishRetryDelayMs,
+          log: log2
+        });
         log2(`published kind ${template.kind} ${signed.id.slice(0, 16)}\u2026`);
       }
       return signed;
@@ -16805,6 +16814,51 @@ async function publishRelease(options) {
   }
 }
 
+// src/claim.ts
+var KIND_IDENTITY_PROOF = 30509;
+function buildClaimTemplate(material) {
+  return {
+    kind: KIND_IDENTITY_PROOF,
+    created_at: material.createdAt,
+    tags: [
+      ["d", material.certificateHash],
+      ["signature", material.signature],
+      ["expiry", String(material.expiry)]
+    ],
+    content: ""
+  };
+}
+function validateClaimMaterial(material) {
+  if (!/^[0-9a-f]{64}$/.test(material.certificateHash)) {
+    throw new Error(`the certificate hash is not a hex SHA-256: ${material.certificateHash}`);
+  }
+  if (!material.signature) throw new Error("the claim has no signature");
+  if (!Number.isInteger(material.createdAt) || material.createdAt <= 0) {
+    throw new Error(`the claim has no creation time: ${material.createdAt}`);
+  }
+  if (!Number.isInteger(material.expiry) || material.expiry <= material.createdAt) {
+    throw new Error(`the claim expires at ${material.expiry}, which is not after ${material.createdAt}`);
+  }
+}
+async function publishClaim(options) {
+  validateClaimMaterial(options.material);
+  const pool = options.pool ?? createRelayPool();
+  const event = await options.signer.signEvent(buildClaimTemplate(options.material));
+  await publishEventWithRetry({
+    pool,
+    relays: options.relays,
+    event,
+    label: `publishing the claim for ${options.material.certificateHash}`,
+    attempts: options.attempts,
+    retryDelayMs: options.retryDelayMs,
+    log: options.log
+  });
+  options.log(
+    `published the claim for certificate ${options.material.certificateHash} as event ${event.id} (valid until ${options.material.expiry})`
+  );
+  return { event };
+}
+
 // src/main.ts
 function input(name) {
   return process.env[`INPUT_${name.toUpperCase().replace(/ /g, "_")}`]?.trim() ?? "";
@@ -16840,6 +16894,7 @@ function log(message) {
 async function main() {
   log(`running on Node ${process.version}`);
   const configPath = input("config") || "zapstore.yaml";
+  let config;
   const mode = input("mode") || "publish";
   const skipIfUnconfigured = flag("skip-if-unconfigured");
   const signWith = input("sign-with") || process.env.SIGN_WITH?.trim() || "";
@@ -16855,12 +16910,14 @@ async function main() {
   if (signWith && !isBunkerUrl(signWith)) setSecret(signWith);
   const relays = (input("relays") || "wss://relay.zapstore.dev").split(",").map((relay) => relay.trim()).filter(Boolean);
   if (relays.length === 0) throw new PublishError("no relays configured");
-  if (needsSigner) {
-    const injected = await syncConfigPubkey(configPath, npubFor(signWith));
-    if (injected) log(`injected the signer's npub into ${configPath}`);
+  if (mode !== "claim") {
+    if (needsSigner) {
+      const injected = await syncConfigPubkey(configPath, npubFor(signWith));
+      if (injected) log(`injected the signer's npub into ${configPath}`);
+    }
+    config = await loadConfig(configPath);
+    log(`loaded ${configPath} for ${config.repository}`);
   }
-  const config = await loadConfig(configPath);
-  log(`loaded ${configPath} for ${config.repository}`);
   const signer = !signWith ? void 0 : isBunkerUrl(signWith) ? await createBunkerSigner(parseBunkerUrl(signWith), {
     clientName: "zapstore-publish",
     clientUrl: "https://github.com/rossigee/zapstore-publish"
@@ -16871,7 +16928,31 @@ async function main() {
   } else {
     log("check mode: no Nostr identity needed, nothing will be signed");
   }
+  if (mode === "claim") {
+    if (!signer) throw new PublishError("a signer is required to publish a claim");
+    const material = {
+      certificateHash: input("claim-certificate-hash").toLowerCase(),
+      signature: input("claim-signature"),
+      createdAt: Number(input("claim-created-at")),
+      expiry: Number(input("claim-expiry"))
+    };
+    validateClaimMaterial(material);
+    const published = await publishClaim({ material, signer, relays, log });
+    setOutput("claim-event-id", published.event.id);
+    setOutput("claim-certificate-hash", material.certificateHash);
+    setOutput("claim-expiry", String(material.expiry));
+    summarise([
+      "### Zapstore claim published",
+      "",
+      `- Certificate: \`${material.certificateHash}\``,
+      `- Event: \`${published.event.id}\``,
+      `- Valid until: ${new Date(material.expiry * 1e3).toISOString()}`
+    ]);
+    await signer.close();
+    return;
+  }
   try {
+    if (!config) throw new PublishError("the listing config was not loaded");
     const result = await publishRelease({
       config,
       signer,

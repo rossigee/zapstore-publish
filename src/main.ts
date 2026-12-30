@@ -13,6 +13,7 @@ import { loadConfig, npubFor, syncConfigPubkey } from "./config.ts";
 import { createLocalSigner, decodeSecretKey, isBunkerUrl, parseBunkerUrl } from "./nostr/signer.ts";
 import { createBunkerSigner } from "./nostr/bunker.ts";
 import { PublishError, publishRelease } from "./publish.ts";
+import { buildClaimTemplate, publishClaim, validateClaimMaterial, type ClaimMaterial } from "./claim.ts";
 import { installUnhandledRejectionGuard } from "./unhandled.ts";
 
 function input(name: string): string {
@@ -55,6 +56,7 @@ async function main(): Promise<void> {
   log(`running on Node ${process.version}`);
 
   const configPath = input("config") || "zapstore.yaml";
+  let config: Awaited<ReturnType<typeof loadConfig>> | undefined;
   const mode = input("mode") || "publish";
   const skipIfUnconfigured = flag("skip-if-unconfigured");
 
@@ -86,17 +88,24 @@ async function main(): Promise<void> {
     .filter(Boolean);
   if (relays.length === 0) throw new PublishError("no relays configured");
 
-  // Inject the signer's npub into the config when it is missing or stale, so the
-  // committed pubkey cannot drift away from the key the relay will verify. A
-  // bunker credential has no knowable identity until after connecting, so it is
-  // left alone and the config must carry its own pubkey.
-  if (needsSigner) {
-    const injected = await syncConfigPubkey(configPath, npubFor(signWith));
-    if (injected) log(`injected the signer's npub into ${configPath}`);
-  }
+  // The listing config is only needed to publish a release. The claim mode
+  // publishes a proof for the signing certificate and has no listing to read,
+  // so it runs without one - a repository that only holds a keystore can
+  // renew its claim without carrying a listing config.
+  if (mode !== "claim") {
+    // Inject the signer's npub into the config when it is missing or stale, so
+    // the committed pubkey cannot drift away from the key the relay will
+    // verify. A bunker credential has no knowable identity until after
+    // connecting, so it is left alone and the config must carry its own
+    // pubkey.
+    if (needsSigner) {
+      const injected = await syncConfigPubkey(configPath, npubFor(signWith));
+      if (injected) log(`injected the signer's npub into ${configPath}`);
+    }
 
-  const config = await loadConfig(configPath);
-  log(`loaded ${configPath} for ${config.repository}`);
+    config = await loadConfig(configPath);
+    log(`loaded ${configPath} for ${config.repository}`);
+  }
 
   const signer = !signWith
     ? undefined
@@ -114,7 +123,32 @@ async function main(): Promise<void> {
     log("check mode: no Nostr identity needed, nothing will be signed");
   }
 
+  if (mode === "claim") {
+    if (!signer) throw new PublishError("a signer is required to publish a claim");
+    const material: ClaimMaterial = {
+      certificateHash: input("claim-certificate-hash").toLowerCase(),
+      signature: input("claim-signature"),
+      createdAt: Number(input("claim-created-at")),
+      expiry: Number(input("claim-expiry")),
+    };
+    validateClaimMaterial(material);
+    const published = await publishClaim({ material, signer, relays, log });
+    setOutput("claim-event-id", published.event.id);
+    setOutput("claim-certificate-hash", material.certificateHash);
+    setOutput("claim-expiry", String(material.expiry));
+    summarise([
+      "### Zapstore claim published",
+      "",
+      `- Certificate: \`${material.certificateHash}\``,
+      `- Event: \`${published.event.id}\``,
+      `- Valid until: ${new Date(material.expiry * 1000).toISOString()}`,
+    ]);
+    await signer.close();
+    return;
+  }
+
   try {
+    if (!config) throw new PublishError("the listing config was not loaded");
     const result = await publishRelease({
       config,
       signer,

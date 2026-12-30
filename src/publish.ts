@@ -132,6 +132,54 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Creates the relay pool the publishing path uses.
+ *
+ * The connection timeout is longer than the nostr-tools default; see
+ * RELAY_CONNECT_TIMEOUT_MS.
+ */
+export function createRelayPool(): RelayPool {
+  return new SimplePool({ maxWaitForConnection: RELAY_CONNECT_TIMEOUT_MS } as never);
+}
+
+export interface PublishEventOptions {
+  pool: RelayPool;
+  relays: string[];
+  event: VerifiedEvent;
+  /** What the log calls the event, e.g. "publishing kind 32267". */
+  label: string;
+  attempts?: number;
+  retryDelayMs?: number;
+  log: (message: string) => void;
+}
+
+/**
+ * Publishes an event, retrying a relay that is slow to answer.
+ *
+ * One promise per relay, so every one has to be awaited or a rejected publish
+ * becomes an unhandled rejection and the caller reports an event no relay has
+ * accepted. A relay that is briefly unreachable or restarting is a transient
+ * failure, not a reason to fail the job: the event is signed and can be sent
+ * again. Only the last attempt propagates the error.
+ */
+export async function publishEventWithRetry(options: PublishEventOptions): Promise<void> {
+  const attempts = options.attempts ?? PUBLISH_ATTEMPTS;
+  const retryDelay = options.retryDelayMs ?? PUBLISH_RETRY_DELAY_MS;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await Promise.all(options.pool.publish(options.relays, options.event));
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts) break;
+      options.log(`${options.label} failed on attempt ${attempt} of ${attempts}: ${String(error)}`);
+      await sleep(retryDelay * attempt);
+    }
+  }
+  throw lastError;
+}
+
 export interface PublishedRelease {
   packageId: string;
   version: string;
@@ -262,11 +310,7 @@ export async function publishRelease(options: PublishOptions): Promise<Published
   const uploadOrPassThrough = async (reference: string): Promise<string> =>
     signOnly ? reference : upload(reference);
 
-  const pool: RelayPool =
-    options.pool ??
-    // The pool is created with a longer connection timeout than the
-    // nostr-tools default; see RELAY_CONNECT_TIMEOUT_MS.
-    new SimplePool({ maxWaitForConnection: RELAY_CONNECT_TIMEOUT_MS } as never);
+  const pool: RelayPool = options.pool ?? createRelayPool();
   try {
     // Narrowed by the guard above: check mode has already returned.
     const signer = options.signer;
@@ -277,32 +321,15 @@ export async function publishRelease(options: PublishOptions): Promise<Published
       if (signOnly) {
         log(`signed kind ${template.kind} ${signed.id.slice(0, 16)}… (not published)`);
       } else {
-        // One promise per relay, so every one has to be awaited or a rejected
-        // publish becomes an unhandled rejection and the "published" line below
-        // is printed for an event no relay has accepted.
-        //
-        // A relay that is slow to answer, briefly unreachable or restarting is
-        // a transient failure, not a reason to fail the release: the event is
-        // signed and can be sent again. Only the last attempt propagates the
-        // error.
-        let lastError: unknown;
-        const attempts = options.publishAttempts ?? PUBLISH_ATTEMPTS;
-        const retryDelay = options.publishRetryDelayMs ?? PUBLISH_RETRY_DELAY_MS;
-        for (let attempt = 1; attempt <= attempts; attempt++) {
-          try {
-            await Promise.all(pool.publish(options.relays, signed));
-            lastError = undefined;
-            break;
-          } catch (error) {
-            lastError = error;
-            if (attempt === attempts) break;
-            log(
-              `publishing kind ${template.kind} failed on attempt ${attempt} of ${attempts}: ${String(error)}`,
-            );
-            await sleep(retryDelay * attempt);
-          }
-        }
-        if (lastError !== undefined) throw lastError;
+        await publishEventWithRetry({
+          pool,
+          relays: options.relays,
+          event: signed,
+          label: `publishing kind ${template.kind}`,
+          attempts: options.publishAttempts,
+          retryDelayMs: options.publishRetryDelayMs,
+          log,
+        });
         log(`published kind ${template.kind} ${signed.id.slice(0, 16)}…`);
       }
       return signed;
